@@ -10,7 +10,7 @@ read-aloud/
 ├── smoke_widget.py       Playwright + Chrome 真实浏览器冒烟
 ├── host-patch/           可选：ZCode 桌面端 asar 补丁（消息操作栏朗读按钮）
 ├── docs/demo.png         演示截图（占位，随首个 Release 补充）
-├── LICENSE               MIT
+├── LICENSE               PolyForm Noncommercial 1.0.0（仅限自用，禁止商用）
 └── README.md             本文件
 ```
 
@@ -453,4 +453,4 @@ python smoke_widget.py <standalone.html>
 
 ## 许可证
 
-[MIT](./LICENSE) © 2026 lwj19959632901-alt
+[PolyForm Noncommercial License 1.0.0](./LICENSE)——仅限个人自用等非商业用途，**禁止任何商业用途**（商用需另行取得授权）。© 2026 lwj19959632901-alt
