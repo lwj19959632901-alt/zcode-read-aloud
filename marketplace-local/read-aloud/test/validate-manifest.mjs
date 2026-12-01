@@ -20,7 +20,7 @@ test("manifest：文件存在且是合法 JSON", () => {
 test("manifest：name=read-aloud, version=1.0.0", () => {
   const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, "utf8"));
   assert.equal(manifest.name, "read-aloud");
-  assert.equal(manifest.version, "1.0.0");
+  assert.equal(manifest.version, "1.0.1");
 });
 
 test("manifest：userConfig 四字段齐全", () => {

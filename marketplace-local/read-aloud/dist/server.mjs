@@ -36,7 +36,7 @@ import {
 
 const RESOURCE_URI = "ui://read-aloud/panel.html";
 const SERVER_NAME = "read-aloud";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.0.1";
 const DEFAULT_MAX_CHARS = 12000;
 const HARD_CHAR_CAP = 200000; // 预审 P2-6：防极端会话撞 8MiB read 上限
 const SYNTH_TIMEOUT_MS = 120000;

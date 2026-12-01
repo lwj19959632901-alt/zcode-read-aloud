@@ -5,7 +5,7 @@
     {
       "name": "read-aloud",
       "source": "./read-aloud",
-      "version": "1.0.0",
+      "version": "1.0.1",
       "description": "朗读当前会话：常驻侧栏面板 + edge-tts 神经音色（8 个中文音色可选），逐块合成播放，支持音色/倍速/进度高亮/停止。",
       "category": "productivity",
       "displayName": "Read Aloud",

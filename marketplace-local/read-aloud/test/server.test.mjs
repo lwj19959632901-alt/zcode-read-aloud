@@ -256,7 +256,7 @@ test("MCP 协议：initialize 返回 capabilities", async () => {
     const resp = await client.call("initialize", { protocolVersion: "2025-06-18" });
     assert.ok(resp.result, "应有 result");
     assert.equal(resp.result.serverInfo.name, "read-aloud");
-    assert.equal(resp.result.serverInfo.version, "1.0.0");
+    assert.equal(resp.result.serverInfo.version, "1.0.1");
     assert.ok(resp.result.capabilities.tools);
     assert.ok(resp.result.capabilities.resources);
     assert.equal(resp.result.capabilities.tools.listChanged, false);
