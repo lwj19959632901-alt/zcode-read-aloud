@@ -161,6 +161,20 @@ zusage 会自动重装自己的注入行（`hooks.json` 的 SessionStart 在每�
 - 播放态高亮**不读** `--color-primary`（当前主题实算为 `#fff`，改字色等于没提示）：固定用
   accent `#4f9cf9` 的背景 tint + 内描边，并同步 `aria-pressed="true"` 给读屏。
 
+## 更新本仓之后（git pull）
+
+常驻 watcher 是长驻进程：`git pull` 只换磁盘上的文件，**跑着的那份还是旧代码**。
+要立刻生效，按命令行精确匹配结束后重武装（幂等）：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "Name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*readaloud-keys-watcher.py*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -ExecutionPolicy Bypass -File .\arm-watcher.ps1
+```
+
+不处理也会在注销重登（计划任务 `AtLogOn`）或 7 天超时重武装时自动切到新代码。
+
 ## 升级 ZCode 之后（自动自愈链）
 
 官方升级（整包替换 `app.asar`）会同时抹掉 zusage 状态条与朗读键两条注入行。

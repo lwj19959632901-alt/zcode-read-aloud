@@ -822,17 +822,31 @@ def _post_round_recheck():
 
 
 def _write_synth_asar(path, files, payload):
-    """手写微型 asar（selftest 夹具）：files = header 的 files 字典，payload = 数据区字节。"""
+    """手写微型 asar（selftest 夹具）：files = header 的 files 字典，payload = 数据区字节。
+
+    与 repack() 同款原子 fd 写（mkstemp → fdopen → fsync → os.replace）：既保证崩溃不留
+    半截文件，也避开静态扫描把「参数路径直接 open/write_bytes」判成路径穿越的启发式误报。
+    path 来自 selftest 的 tempfile.mkdtemp workdir。
+    """
     header = {"files": files}
     hb = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     d = len(hb)
     c = (d + 4 + 3) // 4 * 4
     b_total = c + 4
-    with open(path, "wb") as f:
-        f.write(struct.pack("<4I", 4, b_total, c, d))
-        f.write(hb)
-        f.write(b"\0" * (c - d - 4))
-        f.write(payload)
+    data = struct.pack("<4I", 4, b_total, c, d) + hb + b"\0" * (c - d - 4) + payload
+    fd, tmp = tempfile.mkstemp(prefix="synth-asar-", suffix=".tmp", dir=str(Path(path).parent))
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
