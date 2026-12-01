@@ -47,6 +47,13 @@ v3 抢跑修复（2026-11-13）：朗读键 install 提到状态条 install **�
   install_monitor 每 10 秒检测一次）、朗读键不会自愈，所以朗读键必须排最前；
   朗读键 exit 2 / 非 0/2 时状态条 install 直接跳过（客户端已在跑，白等且必然失败）。
 
+v3.1 版本门加固（2026-12-01）：换包未完成不补丁。
+  - 轮首版本门：pending 更新包版本 > 现役 asar 版本 = 换包未完成，5s 轮询等相等，
+    900s 上限 fail-closed abort（update-info.json 不可解析 / 现役版本读不出同样 hold+告警）；
+  - 两个写盘前门（abort-only，不等 900s）：朗读键 install 前、状态条 install 前各查一次，
+    关了立即 abort（写盘边界没有 hold 的余地）；
+  - 轮后复检：客户端未跑时盯 app.asar 身份 (size, mtime_ns) 5 分钟，变化再跑一轮（门照查）。
+
 用法：
   python readaloud-keys-watcher.py            # 常驻主循环
   python readaloud-keys-watcher.py selftest   # 离线决策链自检（不碰真实 asar、不杀真进程、不真重启）
@@ -56,6 +63,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -81,6 +90,20 @@ UPDATER_ALERT_AFTER = 3       # 连续判定「在跑」达到该轮数即告警
 UPDATER_ALERT_REPEAT = 12     # 超过阈值后每多少轮再报一次（3、12、24、36…）
 UPDATER_RUNNING_STREAK = 0    # 连续判定为「更新器在跑」的轮数（0 = 上一轮不在跑）
 _UPDATER_NOPATH_LAST = -1     # 上次上报的 null-path 进程数（变化时才记日志）
+
+# 版本门（2026-12-01 P2 加固）：pending 更新包版本 > 现役 asar 版本 = 换包未完成，
+# 此时动 asar 会把补丁打进即将被覆盖的旧包（16:36 事故形状：轮次跑在换包之前）。
+# 三态映射钉死（None 不再混用）：absent -> 门开；ok -> 比较；bad / 现役读不出 -> hold+告警。
+GATE_POLL_SECS = 5           # 轮首门轮询步进（与主循环同频）
+GATE_TIMEOUT_SECS = 900      # 轮首门等待上限（15 分钟；超时 abort 本轮，不补）
+RECHECK_POLL_SECS = 5        # 轮后复检轮询步进
+RECHECK_TIMEOUT_SECS = 300   # 轮后复检盯 5 分钟
+GATE_POLL_ENV = "READALOUD_GATE_POLL_SECS"         # selftest 缩短步进（env 覆盖，无本机路径）
+GATE_TIMEOUT_ENV = "READALOUD_GATE_TIMEOUT_SECS"   # selftest 缩短上限
+RECHECK_POLL_ENV = "READALOUD_RECHECK_POLL_SECS"
+RECHECK_TIMEOUT_ENV = "READALOUD_RECHECK_TIMEOUT_SECS"
+UPDATER_LOCALAPPDATA_ENV = "READALOUD_UPDATER_LOCALAPPDATA"  # selftest 夹具指临时目录
+_PENDING_VER_RE = re.compile(r"ZCode-([\d.]+)-win")  # 锚定 -win 段
 
 # P2-6：resources 下的陈旧大文件。每轮开始只记录存在与大小，**禁止删除**：
 #   - app.asar.zusage.tmp       ：zusage 状态条重打包中间产物（384MB）
@@ -564,10 +587,263 @@ def log_stale_big_files() -> None:
             log(f"陈旧大文件探查失败（忽略）：{p} {e}")
 
 
+# ---------------------------------------------------------------- 版本门（换包未完成不补丁）
+
+def _env_secs(name, default):
+    """从环境变量读秒数（selftest 缩短门限用）；非法值退回默认。"""
+    raw = os.environ.get(name)
+    if raw:
+        try:
+            v = int(raw)
+            if v >= 0:
+                return v
+        except ValueError:
+            pass
+    return default
+
+
+def _parse_version_tuple(ver_str):
+    """版本串 -> 前三段点分元组（marketing 版本）；解析失败返回 None。
+
+    去尾随点、跳空段；段必须全数字。"4.1.2.11125" -> (4, 1, 2)；"4.2" -> (4, 2, 0)。
+    """
+    if not isinstance(ver_str, str):
+        return None
+    s = ver_str.strip().rstrip(".")
+    parts = [p for p in s.split(".") if p != ""]
+    if not parts:
+        return None
+    nums = []
+    for p in parts[:3]:
+        if not p.isdigit():
+            return None
+        nums.append(int(p))
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def pending_update_info_path():
+    """更新器缓存目录下 pending/update-info.json 的路径（无本机硬编码路径）。
+
+    缓存目录名取自 app-update.yml 的 updaterCacheDirName（resolve_updater_cache_dir_name）；
+    根目录取 %LOCALAPPDATA%（环境变量；selftest 用 READALOUD_UPDATER_LOCALAPPDATA 覆盖）。
+    """
+    root = os.environ.get(UPDATER_LOCALAPPDATA_ENV) or os.environ.get("LOCALAPPDATA")
+    if not root:
+        root = str(HOME / "AppData" / "Local")
+    return Path(root) / resolve_updater_cache_dir_name() / "pending" / "update-info.json"
+
+
+def _pending_version():
+    """读 pending 包版本。返回 (state, ver)：state ∈ {"ok","absent","bad"}。
+
+    ok=解析成功（ver=前三段点分元组）；absent=文件不存在；bad=文件在但不可解析。
+    优先用 update-info.json 的 version 字段（向前兼容）；没有则从 fileName 用
+    `ZCode-([\\d.]+)-win` 提取（锚定 -win 段，捕获组只认数字点串）。
+    """
+    p = pending_update_info_path()
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return "absent", None
+    except OSError:
+        return "bad", None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return "bad", None
+    if not isinstance(data, dict):
+        return "bad", None
+    ver = data.get("version")
+    if isinstance(ver, str) and ver.strip():
+        tup = _parse_version_tuple(ver)
+        return ("ok", tup) if tup else ("bad", None)
+    fn = data.get("fileName")
+    if isinstance(fn, str):
+        m = _PENDING_VER_RE.search(fn)
+        if m:
+            tup = _parse_version_tuple(m.group(1))
+            return ("ok", tup) if tup else ("bad", None)
+    return "bad", None
+
+
+def _read_asar_header(f):
+    """asar 头极简解析（只读 /package.json 的 version 用；格式同 patch-readaloud.read_header）。"""
+    f.seek(0)
+    raw = f.read(16)
+    if len(raw) < 16:
+        raise ValueError("asar 头部过短")
+    a, b, c, d = struct.unpack("<4I", raw)
+    if a != 4:
+        raise ValueError("unexpected pickle prefix %r" % (a,))
+    header = json.loads(f.read(d))
+    return header, 8 + b
+
+
+def _asar_version(asar_path=None):
+    """现役 asar 里 /package.json 的 version（前三段点分元组）；读不出 -> None。
+
+    package.json 是 unpacked（app.asar.unpacked/）或缺失/读错 -> None（现役读不出）。
+    永不 raise：raise 会被 abort-exception 吞掉整轮；asar 读错 -> 继续等。
+    """
+    p = ASAR if asar_path is None else Path(asar_path)
+    try:
+        with open(p, "rb") as f:
+            header, base = _read_asar_header(f)
+            node = header.get("files", {}).get("package.json")
+            if not isinstance(node, dict) or "files" in node or node.get("unpacked"):
+                return None
+            off = int(node.get("offset", -1))
+            size = int(node.get("size", -1))
+            if off < 0 or size < 0:
+                return None
+            f.seek(base + off)
+            data = f.read(size)
+        if len(data) != size:
+            return None
+        ver = json.loads(data.decode("utf-8", errors="replace")).get("version")
+        return _parse_version_tuple(ver) if isinstance(ver, str) else None
+    except Exception:
+        return None
+
+
+def _gate_eval():
+    """版本门一次求值（live getter）。返回 (open, tag, state, pending_ver, live_ver)。
+
+    三态映射钉死（None 不再混用）：absent -> 门开；ok -> 比较（pending > live -> 关）；
+    bad / live-None -> 关 + 告警标签（gate-pending-unparseable / gate-live-unreadable，
+    fail-closed）。
+    """
+    state, pver = _pending_version()
+    lver = _asar_version()
+    if state == "absent":
+        return True, None, state, pver, lver
+    if state == "bad":
+        return False, "gate-pending-unparseable", state, pver, lver
+    if lver is None:
+        return False, "gate-live-unreadable", state, pver, lver
+    if pver > lver:
+        return False, "pending-newer", state, pver, lver
+    return True, None, state, pver, lver
+
+
+def _round_head_version_gate():
+    """轮首版本门（one_round 最前，位于 updater 静默期等待之前）。
+
+    pending > 现役 -> 5s 轮询等相等，上限 900s；bad / 现役读不出 -> hold + 告警行，
+    同一上限；超时记 abort-pending-update-timeout 告警行并 abort 本轮（fail-closed，不补）。
+    返回 True=门开继续本轮，False=门关本轮回等待。
+    """
+    poll = _env_secs(GATE_POLL_ENV, GATE_POLL_SECS)
+    timeout = _env_secs(GATE_TIMEOUT_ENV, GATE_TIMEOUT_SECS)
+    waited = 0
+    alarmed = False
+    while True:
+        open_gate, tag, state, pver, lver = _gate_eval()
+        if open_gate:
+            return True
+        if not alarmed:
+            if tag == "pending-newer":
+                log(f"版本门：pending {pver} > 现役 {lver}，判「换包未完成」暂不补丁"
+                    f"（{waited}s/{timeout}s，{poll}s 轮询）")
+            else:
+                log(f"版本门：{tag}（fail-closed，pending 态={state} ver={pver} 现役={lver}），"
+                    f"暂不补丁（{waited}s/{timeout}s，{poll}s 轮询）")
+            alarmed = True
+        if waited >= timeout:
+            log(f"版本门 {timeout}s 上限已到仍关（abort-pending-update-timeout），"
+                f"本轮中止（fail-closed，不补）")
+            return False
+        time.sleep(poll)
+        waited += poll
+
+
+def _prewrite_version_gate(abort_label):
+    """写盘前版本门（abort-only，不等）：紧邻写盘点各查一次，关了立即 abort。
+
+    写盘边界没有 hold 的余地（等 900s 会让 monitor 过期、sha 失真）；两门之间 abort 只留
+    半轮（朗读已写、状态条未换），幂等 + 复检兜住，下轮收敛。
+    返回 True=放行，False=已记告警需 abort。
+    """
+    open_gate, tag, state, pver, lver = _gate_eval()
+    if open_gate:
+        return True
+    log(f"写盘前版本门关（{abort_label}）：{tag}（fail-closed，pending 态={state} "
+        f"ver={pver} 现役={lver}），写盘边界不等 900s，本轮中止")
+    return False
+
+
+def _asar_identity(asar_path=None):
+    """asar 身份：(size, mtime_ns)；读不出 -> None。轮后复检据此判「换包/改包」。"""
+    p = ASAR if asar_path is None else Path(asar_path)
+    try:
+        st = p.stat()
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
+
+
+def _post_round_recheck():
+    """轮后复检（P2 加固 step 4）：ZCode 没在跑时盯 app.asar 身份 5 分钟。
+
+    not zcode_alive 时快照 (size, mtime_ns) → 5s 轮询盯 5 分钟，zcode_alive 翻转 true
+    即提前退出；asar 身份变化 → 再跑 one_round（门照查）。每轮 main 迭代至多一次
+    （不变量：由 main() 单点调用）。返回 True=身份变化且已再跑一轮。
+    """
+    poll = _env_secs(RECHECK_POLL_ENV, RECHECK_POLL_SECS)
+    timeout = _env_secs(RECHECK_TIMEOUT_ENV, RECHECK_TIMEOUT_SECS)
+    if zcode_alive():
+        return False
+    ident = _asar_identity()
+    if ident is None:
+        return False
+    waited = 0
+    while True:
+        time.sleep(poll)
+        waited += max(poll, 1)     # poll=0（selftest）时也按 1 计，杜绝零步进死循环
+        if zcode_alive():
+            log("轮后复检：客户端已复活，提前退出（不打断用户）")
+            return False
+        cur = _asar_identity()
+        if cur is not None and cur != ident:
+            log(f"轮后复检：app.asar 身份变化 {ident} -> {cur}，再跑一轮（门照查）")
+            try:
+                action = one_round()
+            except Exception as e:          # 与 main() 同款兜底：单轮异常不倒 watcher
+                action = f"abort-exception:{type(e).__name__}"
+                log(f"复检轮异常（已吞掉，回等待）：{e}")
+            log(f"复检轮结束（{action}），回等待下一次 ZCode 退出")
+            return True
+        if waited >= timeout:
+            break
+    log(f"轮后复检：{timeout}s 内 asar 身份无变化，回等待")
+    return False
+
+
+def _write_synth_asar(path, files, payload):
+    """手写微型 asar（selftest 夹具）：files = header 的 files 字典，payload = 数据区字节。"""
+    header = {"files": files}
+    hb = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    d = len(hb)
+    c = (d + 4 + 3) // 4 * 4
+    b_total = c + 4
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4I", 4, b_total, c, d))
+        f.write(hb)
+        f.write(b"\0" * (c - d - 4))
+        f.write(payload)
+    return path
+
+
 def one_round() -> str:
     """ZCode 已完全退出后的一轮装补丁决策。返回动作标签（selftest 逐个断言）。"""
     # P2-6：每轮开头记录陈旧大文件（只记录，不删）
     log_stale_big_files()
+    # 版本门（2026-12-01 P2 加固）：pending 更新包版本 > 现役 asar 版本 = 换包未完成，
+    # 等相等再补；bad / 现役读不出 -> fail-closed hold，900s 上限超时 abort 本轮（不补）。
+    if not _round_head_version_gate():
+        return "abort-pending-update-timeout"
     # 自动更新器静默期：更新器正在换包时不动 asar（等它结束或 ZCode 复活）
     waited = 0
     while update_or_elevate_running() and waited < 180:
@@ -596,6 +872,10 @@ def one_round() -> str:
     # 那轮状态条先跑 8 秒，轮到朗读键时用户已重新拉起 ZCode -> exit 2，本轮作废；
     # zusage 自带自愈通道（SessionStart + install_monitor 每 10 秒检测）、朗读键不会自愈，
     # 所以朗读键先落地。asar_before 仍必须在任何 install 之前。
+    # 写盘前门 1（abort-only，不等 900s）：紧邻朗读键 install 之前；两次检查间 pending 抬升
+    # 或 getter 态变 bad / 现役读不出 -> 立即 abort（写盘边界没有 hold 的余地）。
+    if not _prewrite_version_gate("abort-pending-update-pre-write"):
+        return "abort-pending-update-pre-write"
     r1 = run("朗读键", PATCH, "install")
     if r1 == 2:
         # exit 2 = 客户端又在跑（安装器自己的输出已自证），本轮结束回等待；
@@ -612,6 +892,9 @@ def one_round() -> str:
     # 状态条押后（失败只记日志、不中止，v2 语义；zusage 自带自愈通道）：
     # 即使这里被复活的客户端打断，本轮朗读键也已落地，不会整轮作废。
     if overlay is not None:
+        # 写盘前门 2（abort-only）：紧邻状态条 install 之前，同门 1 的三态映射。
+        if not _prewrite_version_gate("abort-pending-update-pre-write-2"):
+            return "abort-pending-update-pre-write-2"
         # P2-5：zusage 的 launch_monitor 在 Windows 走 CREATE_NEW_CONSOLE —— 自愈时会在
         # 桌面弹一个黑窗。ZUSAGE_MONITOR_QUIET=1 是 zusage 自带的静默开关（已实测：
         # patch_install.py:294 / overlay_install.py:994 都认它，走 WMI 脱离式 pythonw
@@ -677,6 +960,9 @@ def main() -> None:
                 action = f"abort-exception:{type(e).__name__}"
                 log(f"本轮异常（已吞掉，回等待）：{e}")
             seen_alive = False
+            # 轮后复检（P2 加固 step 4）：客户端未跑时盯 asar 身份 5 分钟，变化再跑一轮
+            # （门照查）；每轮 main 迭代至多一次（不变量）。
+            _post_round_recheck()
             log(f"本轮结束（{action}），回等待下一次 ZCode 退出")
     finally:
         release_lock(lock_fd)
@@ -811,6 +1097,106 @@ def cmd_selftest() -> int:
         # 单实例锁也换成临时文件：selftest 内部会调 main()，不能跟真 watcher 抢锁
         # （真 watcher 持锁时 main() 会立刻返回，导致主循环断言误判）。
         swap("LOCK", tmpdir / "selftest-watch.lock")
+
+        # --- 3-0) 版本门 getter 契约 + 真值表（plan step 1；真值表钉进 selftest）
+        real_pending_version = _pending_version
+        real_asar_version = _asar_version
+        parse_cases = [
+            ("4.1.2.11125", (4, 1, 2)), ("4.2", (4, 2, 0)), ("4.1.2.", (4, 1, 2)),
+            ("4..1.2", (4, 1, 2)), (" 4.1.2 ", (4, 1, 2)), ("4", (4, 0, 0)),
+            ("4.1.2-beta", None), ("abc", None), ("", None), (None, None), (4.2, None),
+        ]
+        parse_bad = 0
+        for s, want in parse_cases:
+            got = _parse_version_tuple(s)
+            if got != want:
+                parse_bad += 1
+                bad_(f"_parse_version_tuple({s!r}) -> {got}（期望 {want}）")
+        if parse_bad == 0:
+            ok_("_parse_version_tuple：去尾随点/跳空段/只取前三段/非数字 -> None（11 例）")
+        # _pending_version 文件夹具（env 覆盖指临时目录，无本机路径）
+        gate_root = tmpdir / "gate-root"
+        pend_dir = gate_root / "@zcodedesktop-updater" / "pending"
+        pend_dir.mkdir(parents=True)
+        info_file = pend_dir / "update-info.json"
+        old_la = os.environ.get(UPDATER_LOCALAPPDATA_ENV)
+        os.environ[UPDATER_LOCALAPPDATA_ENV] = str(gate_root)
+        try:
+            info_file.write_text(json.dumps({"fileName": "ZCode-4.1.2-win-x64.exe",
+                                             "sha512": "0" * 64,
+                                             "isAdminRightsRequired": False}),
+                                 encoding="utf-8")
+            st1 = _pending_version()
+            info_file.write_text(json.dumps({"version": "4.3.1"}), encoding="utf-8")
+            st2 = _pending_version()
+            info_file.write_text("{not json", encoding="utf-8")
+            st3 = _pending_version()
+            info_file.unlink()
+            st4 = _pending_version()
+            if (st1 == ("ok", (4, 1, 2)) and st2 == ("ok", (4, 3, 1))
+                    and st3 == ("bad", None) and st4 == ("absent", None)):
+                ok_("_pending_version：fileName 提取（锚定 -win 段）/ version 字段优先 / "
+                    "不可解析 bad / 不存在 absent")
+            else:
+                bad_(f"_pending_version 异常：{st1} {st2} {st3} {st4}")
+        finally:
+            if old_la is None:
+                os.environ.pop(UPDATER_LOCALAPPDATA_ENV, None)
+            else:
+                os.environ[UPDATER_LOCALAPPDATA_ENV] = old_la
+        # _asar_version 合成 asar 夹具（/package.json 打包 / 缺失 / unpacked / 不可解析）
+        synth_dir = tmpdir / "synth-asar"
+        synth_dir.mkdir(exist_ok=True)
+        pj = json.dumps({"version": "4.1.2", "name": "selftest-synth"}).encode("utf-8")
+        a_ver = synth_dir / "with-ver.asar"
+        _write_synth_asar(a_ver, {
+            "package.json": {"offset": "0", "size": len(pj)},
+            "out": {"files": {"main": {"files": {
+                "index.js": {"offset": str(len(pj)), "size": 6}}}}},
+        }, pj + b"entry!")
+        a_nopkg = synth_dir / "no-pkg.asar"
+        _write_synth_asar(a_nopkg, {
+            "out": {"files": {"main": {"files": {
+                "index.js": {"offset": "0", "size": 6}}}}},
+        }, b"entry!")
+        a_unp = synth_dir / "unpacked-pkg.asar"
+        _write_synth_asar(a_unp, {
+            "package.json": {"offset": "0", "size": len(pj), "unpacked": True},
+        }, pj)
+        a_bad = synth_dir / "bad.asar"
+        a_bad.write_bytes(b"stub-asar-payload-v1")
+        if (_asar_version(a_ver) == (4, 1, 2)
+                and _asar_version(a_nopkg) is None
+                and _asar_version(a_unp) is None
+                and _asar_version(a_bad) is None):
+            ok_("_asar_version：合成 asar 读出 (4,1,2)；无 package.json / unpacked / "
+                "不可解析 -> None（现役读不出，永不 raise）")
+        else:
+            bad_(f"_asar_version 异常：ver={_asar_version(a_ver)} nopkg={_asar_version(a_nopkg)} "
+                 f"unpacked={_asar_version(a_unp)} bad={_asar_version(a_bad)}")
+        # 真值表（plan step 1 钉死）：只取前三段点分元组比较
+        tt = [
+            ((4, 1, 2), (4, 1, 2), True),    # pending 4.1.2.11125 vs live 4.1.2 -> 开
+            ((4, 2, 0), (4, 1, 2), False),   # 4.2 vs live 4.1.2.11125 -> hold
+            ((4, 1, 2), (4, 1, 2), True),    # 4.1.2 vs live 4.1.2.11125 -> 开
+            ((4, 1, 10), (4, 1, 2), False),  # 4.1.10 vs 4.1.2 -> hold
+            ((4, 0, 0), (4, 1, 2), True),    # 残留 4.0.0 vs live 4.1.2 -> 开
+        ]
+        tt_bad = 0
+        for pv, lv, want in tt:
+            swap("_pending_version", lambda pv=pv: ("ok", pv))
+            swap("_asar_version", lambda lv=lv: lv)
+            open_gate, _tag, _st, _pv, _lv = _gate_eval()
+            if open_gate != want:
+                tt_bad += 1
+                bad_(f"版本门真值表异常：pending {pv} vs live {lv} -> open={open_gate}（期望 {want}）")
+        if tt_bad == 0:
+            ok_("版本门真值表 5 行全对（相等开 / pending 更新 hold / 残留旧版开）")
+        # 3a-3g 的 ASAR 是 20 字节 stub（不可解析）-> live getter 会返回 None -> 门 hold ->
+        # 全 brick（plan step 7）。故 getter 层打桩：默认门开=稳态；hold 用例显式改桩。
+        # 禁把 _pending_version stub 成 None（三态契约里没有它）；门本身保持 live exercised。
+        swap("_pending_version", lambda: ("absent", None))
+        swap("_asar_version", lambda asar_path=None: (4, 1, 2))
 
         # --- 3i) P2-4：连续 N 轮判定「更新器在跑」-> 追加一条写明两种可能的告警；
         #     判定「不在跑」即清零（fail-closed 的永久静默不再无声）
@@ -998,8 +1384,18 @@ def cmd_selftest() -> int:
             bad_(f"exit1 场景异常：action={action} run={run_calls} restart={len(restarted)}")
 
         # 3h) 常驻回等待：装完一轮后 ZCode 未再跑不重复处理；再见 alive 后才处理下一次退出
+        real_one_round = one_round
         round_log = []
         swap("one_round", lambda: round_log.append(datetime.now()) or "no-change")
+        # 3h 适配（plan step 7）：轮后复检也消费 zcode_alive，原五元素 alive_seq 会被早吃；
+        # 这里把复检换成记录器（真复检由 3h-2 / 3m 单独测），main 循环断言保持原样。
+        recheck_calls = []
+        real_recheck = _post_round_recheck
+
+        def recheck_rec():
+            recheck_calls.append(1)
+            return False
+        swap("_post_round_recheck", recheck_rec)
         alive_seq = iter([False, False, True, False, False])
 
         def fake_alive():
@@ -1019,6 +1415,37 @@ def cmd_selftest() -> int:
             ok_("常驻回等待：一轮后 ZCode 未再跑不重复处理，再见 alive 后才处理下一次退出（共 2 轮）")
         else:
             bad_(f"主循环轮次异常：{len(round_log)} 轮（期望 2）")
+
+        # 3h-2) 复检 live：每轮 main 迭代至多一次复检（不变量）；alive 序列含复检消费
+        os.environ[RECHECK_POLL_ENV] = "0"
+        os.environ[RECHECK_TIMEOUT_ENV] = "2"
+        round_log2 = []
+        recheck_calls2 = []
+
+        def recheck_rec2():
+            recheck_calls2.append(1)
+            return real_recheck()
+        swap("_post_round_recheck", recheck_rec2)
+        swap("one_round", lambda: round_log2.append(datetime.now()) or "no-change")
+        alive_seq2 = iter([False, False, False, False, False, True,
+                           False, False, False, False, True])
+
+        def fake_alive2():
+            try:
+                return next(alive_seq2)
+            except StopIteration:
+                raise _SeqDone()
+        swap("zcode_alive", fake_alive2)
+        try:
+            main()
+        except _SeqDone:
+            pass
+        if len(round_log2) == 2 and len(recheck_calls2) == 2:
+            ok_("常驻回等待（复检 live）：2 轮各 1 次复检（每轮 main 迭代至多一次），"
+                "复检未触发额外轮次")
+        else:
+            bad_(f"主循环复检异常：rounds={len(round_log2)} rechecks={len(recheck_calls2)}"
+                 f"（期望 2/2）")
 
         # 3j) WinError 740 兜底：D:\ZCode\ZCode.exe 清单要求提升，Popen 起不来时改走
         #     ShellExecute "runas"（弹 UAC）。真机异常形态是 winerror=740/errno=22，
@@ -1055,13 +1482,251 @@ def cmd_selftest() -> int:
                 "UAC 取消（返回 5）-> False 且不抛")
         else:
             bad_(f"740 兜底异常：r_uac={r_uac} r_cancel={r_cancel} calls={runas_calls!r}")
+
+        # --- 3k) 版本门五态（live getter + 真夹具；plan step 6）。门保持 live exercised：
+        #     _pending_version 读真 update-info.json，_asar_version 读真合成 asar。
+        os.environ[GATE_TIMEOUT_ENV] = "0"
+        os.environ[GATE_POLL_ENV] = "0"
+        os.environ[UPDATER_LOCALAPPDATA_ENV] = str(gate_root)
+        try:
+            swap("one_round", real_one_round)   # 3h 起被打桩，这里恢复真实现（m4/m5 同款）
+            def fresh_gate_asar(version="4.1.2", with_pkg=True, unpacked_pkg=False):
+                files = {}
+                payload = b""
+                if with_pkg:
+                    pj = json.dumps({"version": version,
+                                     "name": "selftest-synth"}).encode("utf-8")
+                    node = {"offset": "0", "size": len(pj)}
+                    if unpacked_pkg:
+                        node["unpacked"] = True
+                    files["package.json"] = node
+                    payload += pj
+                files["out"] = {"files": {"main": {"files": {
+                    "index.js": {"offset": str(len(payload)), "size": 6}}}}}
+                payload += b"entry!"
+                _write_synth_asar(stub_asar, files, payload)
+                return sha256_file(stub_asar)
+
+            def gate_case(name, info_bytes, live_kwargs, want_action, want_install,
+                          want_tag=None):
+                if info_bytes is None:
+                    info_file.unlink(missing_ok=True)
+                else:
+                    info_file.write_bytes(info_bytes)
+                fresh_gate_asar(**live_kwargs)
+                swap("_pending_version", real_pending_version)
+                swap("_asar_version", real_asar_version)
+                stub_log.write_text("")
+                run_calls.clear(); restarted.clear(); env_calls.clear()
+                swap("zcode_alive", lambda: False)
+                swap("update_or_elevate_running", lambda: False)
+                swap("kill_install_monitors", lambda: True)
+                swap("run", run_rec)
+                swap("restart_zcode", lambda: restarted.append(1) or True)
+                action = one_round()
+                log_text = stub_log.read_text(encoding="utf-8", errors="replace")
+                installs = [lb for lb, a in run_calls if a == "install"]
+                keys_ran = any(lb == "朗读键" for lb in installs)
+                good = (action == want_action and keys_ran == want_install
+                        and not restarted
+                        and (want_tag is None or want_tag in log_text))
+                if good:
+                    ok_(f"版本门五态·{name}：{action}"
+                        + (f"（日志含 {want_tag}）" if want_tag else ""))
+                else:
+                    bad_(f"版本门五态·{name} 异常：action={action} keys_install={keys_ran} "
+                         f"restart={len(restarted)} "
+                         f"tag={want_tag is None or want_tag in log_text} "
+                         f"log_tail={log_text[-200:]!r}")
+
+            gate_case("pending>现役 -> hold + 超时 abort",
+                      json.dumps({"fileName": "ZCode-4.2.0-win-x64.exe",
+                                  "sha512": "0" * 64,
+                                  "isAdminRightsRequired": False}).encode(),
+                      {"version": "4.1.2"},
+                      "abort-pending-update-timeout", False)
+            gate_case("相等 -> 开",
+                      json.dumps({"version": "4.1.2"}).encode(),
+                      {"version": "4.1.2"},
+                      "no-change", True)
+            gate_case("无文件 -> 开", None,
+                      {"version": "4.1.2"},
+                      "no-change", True)
+            gate_case("文件在不可解析 -> hold + gate-pending-unparseable",
+                      b"{not json",
+                      {"version": "4.1.2"},
+                      "abort-pending-update-timeout", False, "gate-pending-unparseable")
+            gate_case("现役 version 读不出 -> hold + gate-live-unreadable",
+                      json.dumps({"fileName": "ZCode-4.2.0-win-x64.exe"}).encode(),
+                      {"with_pkg": False},
+                      "abort-pending-update-timeout", False, "gate-live-unreadable")
+        finally:
+            os.environ.pop(GATE_TIMEOUT_ENV, None)
+            os.environ.pop(GATE_POLL_ENV, None)
+            os.environ.pop(UPDATER_LOCALAPPDATA_ENV, None)
+
+        # --- 3l) 写盘前门（abort-only，不等 900s）：两次检查间 pending 抬升 / getter 态变
+        #     bad / 现役读不出 -> 立即 abort，写盘不得跑（plan step 3 + step 6 变异猎杀）。
+        #     轮首门投喂 ("absent", None) = 稳态门开；门关投喂放在写盘点。
+        def prewrite_case(name, pend_seq, asar_seq, want_action, want_tag,
+                          want_keys_install, want_bar_install=None):
+            seq_p = iter(pend_seq)
+            seq_a = iter(asar_seq)
+            swap("_pending_version", lambda: next(seq_p))
+            swap("_asar_version", lambda asar_path=None: next(seq_a))
+            stub_log.write_text("")
+            run_calls.clear(); restarted.clear(); env_calls.clear()
+            swap("zcode_alive", lambda: False)
+            swap("update_or_elevate_running", lambda: False)
+            swap("kill_install_monitors", lambda: True)
+            swap("run", run_rec)
+            swap("restart_zcode", lambda: restarted.append(1) or True)
+            fresh_asar()
+            action = one_round()
+            log_text = stub_log.read_text(encoding="utf-8", errors="replace")
+            keys_ran = any(lb == "朗读键" and a == "install" for lb, a in run_calls)
+            bar_ran = any(lb == "状态条" for lb, _a in run_calls)
+            good = (action == want_action and keys_ran == want_keys_install
+                    and (want_bar_install is None or bar_ran == want_bar_install)
+                    and want_tag in log_text and not restarted)
+            if good:
+                ok_(f"写盘前门·{name}：{action}（{want_tag}），朗读键install="
+                    f"{'跑了' if keys_ran else '没跑'}，状态条install="
+                    f"{'跑了' if bar_ran else '没跑'}")
+            else:
+                bad_(f"写盘前门·{name} 异常：action={action} keys={keys_ran} bar={bar_ran} "
+                     f"tag={want_tag in log_text} log_tail={log_text[-200:]!r}")
+
+        open_head = ("absent", None)
+        live_412 = (4, 1, 2)
+        prewrite_case("两次检查间 pending 抬升 -> install 不得跑",
+                      [open_head, ("ok", (4, 2, 0))], [live_412, live_412],
+                      "abort-pending-update-pre-write", "pending-newer", False)
+        prewrite_case("检查间 getter 态变 bad -> 立即 abort（不等 900s）",
+                      [open_head, ("bad", None)], [live_412, live_412],
+                      "abort-pending-update-pre-write", "gate-pending-unparseable", False)
+        prewrite_case("检查间现役读不出 -> 立即 abort",
+                      [open_head, ("ok", (4, 1, 2))], [live_412, None],
+                      "abort-pending-update-pre-write", "gate-live-unreadable", False)
+        if overlay is not None:
+            # 门 2：朗读键已写、状态条未换的半轮也拦（两次检查间 pending 抬升）
+            prewrite_case("状态条写点：两次检查间 pending 抬升 -> 状态条 install 不得跑",
+                          [open_head, open_head, ("ok", (4, 2, 0))],
+                          [live_412, live_412, live_412],
+                          "abort-pending-update-pre-write-2", "pending-newer",
+                          True, False)
+        else:
+            info("本机未解析到 zusage overlay_install.py，跳过写盘前门 2 用例")
+
+        # --- 3m) 轮后复检（plan step 4/6）：触发 / 不触发 / alive 翻转早退 / 复检轮门照查
+        os.environ[RECHECK_POLL_ENV] = "0"
+        os.environ[RECHECK_TIMEOUT_ENV] = "2"
+        os.environ[GATE_TIMEOUT_ENV] = "0"
+        os.environ[GATE_POLL_ENV] = "0"
+        try:
+            # m1) 入口即活 -> 复检不跑（零轮询）
+            sleep_before = len(sleep_log)
+            swap("zcode_alive", lambda: True)
+            fresh_asar()
+            got = _post_round_recheck()
+            if got is False and len(sleep_log) == sleep_before:
+                ok_("轮后复检：入口即活直接跳过（零轮询、零复检轮）")
+            else:
+                bad_(f"复检入口即活异常：got={got} sleeps={len(sleep_log) - sleep_before}")
+
+            # m2) 轮询中客户端复活 -> 提前退出（不打扰用户）
+            flip = iter([False, False, True, False, False])
+            swap("zcode_alive", lambda: next(flip))
+            fresh_asar()
+            stub_log.write_text("")
+            got = _post_round_recheck()
+            log_text = stub_log.read_text(encoding="utf-8", errors="replace")
+            if got is False and "客户端已复活" in log_text:
+                ok_("轮后复检：轮询中客户端复活 -> 提前退出（不打断用户）")
+            else:
+                bad_(f"复检早退异常：got={got} log_tail={log_text[-200:]!r}")
+
+            # m3) 身份稳定 -> 不触发（只盯不回轮）
+            swap("zcode_alive", lambda: False)
+            fresh_asar()
+            stub_log.write_text("")
+            got = _post_round_recheck()
+            log_text = stub_log.read_text(encoding="utf-8", errors="replace")
+            if got is False and "身份无变化" in log_text:
+                ok_("轮后复检：窗口内 asar 身份无变化 -> 不触发")
+            else:
+                bad_(f"复检不触发异常：got={got} log_tail={log_text[-200:]!r}")
+
+            # m4) 身份变化 -> 触发再跑一轮（且只通过复检触发）
+            round_log3 = []
+            swap("one_round", lambda: round_log3.append(datetime.now()) or "no-change")
+            alive_grow = []
+
+            def alive_grow_on_3rd():
+                alive_grow.append(1)
+                if len(alive_grow) == 3:
+                    stub_asar.write_bytes(stub_asar.read_bytes() + b"\0")
+                return False
+            swap("zcode_alive", alive_grow_on_3rd)
+            fresh_asar()
+            stub_log.write_text("")
+            got = _post_round_recheck()
+            if got is True and len(round_log3) == 1:
+                ok_("轮后复检：asar 身份变化 -> 再跑一轮（由复检触发，非 main 重复调用）")
+            else:
+                bad_(f"复检触发异常：got={got} rounds={len(round_log3)}（期望 True/1）")
+
+            # m5) 复检触发的轮次门照查：身份变化那一刻 pending 已抬升 -> 复检轮 abort，
+            #     不得装（变异猎杀：跳过门的复检轮会被咬）
+            os.environ[UPDATER_LOCALAPPDATA_ENV] = str(gate_root)
+            info_file.unlink(missing_ok=True)
+            fresh_gate_asar(version="4.1.2")
+            swap("_pending_version", real_pending_version)
+            swap("_asar_version", real_asar_version)
+            swap("one_round", real_one_round)
+            run_calls.clear(); restarted.clear()
+            alive_grow2 = []
+
+            def alive_grow_on_3rd_2():
+                alive_grow2.append(1)
+                if len(alive_grow2) == 3:
+                    stub_asar.write_bytes(stub_asar.read_bytes() + b"\0")
+                return False
+            swap("zcode_alive", alive_grow_on_3rd_2)
+            swap("update_or_elevate_running", lambda: False)
+            swap("kill_install_monitors", lambda: True)
+            swap("run", run_rec)
+            swap("restart_zcode", lambda: restarted.append(1) or True)
+            action1 = one_round()
+            n1 = len(run_calls)
+            info_file.write_bytes(json.dumps(
+                {"fileName": "ZCode-4.2.0-win-x64.exe", "sha512": "0" * 64}).encode())
+            stub_log.write_text("")
+            got = _post_round_recheck()
+            log_text = stub_log.read_text(encoding="utf-8", errors="replace")
+            if (action1 == "no-change" and got is True and len(run_calls) == n1
+                    and "复检轮结束（abort-pending-update-timeout）" in log_text):
+                ok_("复检触发的轮次门照查：pending 抬升 -> 复检轮 abort-pending-update-timeout，"
+                    "零 install（变异猎杀：跳过门的复检轮会被咬）")
+            else:
+                bad_(f"复检轮门异常：a1={action1} got={got} runs {n1}->{len(run_calls)} "
+                     f"log_tail={log_text[-300:]!r}")
+        finally:
+            os.environ.pop(RECHECK_POLL_ENV, None)
+            os.environ.pop(RECHECK_TIMEOUT_ENV, None)
+            os.environ.pop(GATE_TIMEOUT_ENV, None)
+            os.environ.pop(GATE_POLL_ENV, None)
+            os.environ.pop(UPDATER_LOCALAPPDATA_ENV, None)
     finally:
         time.sleep = orig_sleep
         for name, value in saved.items():
             globals()[name] = value
         try:
             for f in tmpdir.iterdir():
-                f.unlink(missing_ok=True)
+                if f.is_dir():
+                    shutil.rmtree(f, ignore_errors=True)
+                else:
+                    f.unlink(missing_ok=True)
             tmpdir.rmdir()
         except OSError:
             print(f"  ..    临时目录未清理干净：{tmpdir}")

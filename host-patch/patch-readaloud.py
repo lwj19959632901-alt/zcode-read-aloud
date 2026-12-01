@@ -324,6 +324,86 @@ def compare_segment(path_a, start_a, path_b, start_b, length):
     return True
 
 
+# ---------------------------------------------------------------- 乱序判据（2026-12-01 P2 step 5）
+
+def payload_offset_sequence(order):
+    """header 序遍历的 payload 偏移序列（跳过 unpacked 节点：其 offset 恒 0，计入必误报；
+    现役 4.1.2 有 17 个 unpacked 文件）。
+    """
+    seq = []
+    for _p, node in order:
+        if node.get("unpacked"):
+            continue
+        seq.append(int(node["offset"]))
+    return seq
+
+
+def is_in_order_asar(asar_path):
+    """in-order 判据：header 序遍历 payload 偏移非递减 = in-order，否则 out-of-order。
+
+    官方 4.1.2 的 asar 载荷序 ≠ 头序（紧致重排产物），任何「逐字节相等」断言在它上面
+    恒红；本函数把两种源分开，selftest 对 out-of-order 源改判结构不变量。
+    """
+    order, _nodes, _count = flatten(asar_path)
+    seq = payload_offset_sequence(order)
+    return all(a <= b for a, b in zip(seq, seq[1:]))
+
+
+def offsets_contiguous(order):
+    """repack 布局不变量：header 序下打包文件偏移连续且单调（首文件从 0 起）。"""
+    running = 0
+    for p, node in order:
+        if node.get("unpacked"):
+            continue
+        if int(node["offset"]) != running:
+            return False, "%s 偏移 %s，期望 %d" % (p, node["offset"], running)
+        running += int(node["size"])
+    return True, ""
+
+
+def audit_repack_unchanged(src_path, dst_path, skip_paths=()):
+    """重排全量审计（out-of-order 源的结构判据，position-independent）。
+
+    判据：文件集相同；count/size/integrity/unpacked 不变；skip_paths 之外每个文件按
+    **各自** header 偏移读出的字节 == 源同路径字节（不要求两包偏移相同）。
+    一次开文件顺序比对（header 只读两次，不做每文件重读 header）。
+    返回 (True, "") / (False, 原因)。
+    """
+    with open(src_path, "rb") as fs, open(dst_path, "rb") as fd:
+        header_s, base_s = read_header(fs)
+        header_d, base_d = read_header(fd)
+        order_s = list(iter_files(header_s))
+        nodes_d = dict(iter_files(header_d))
+        if len(order_s) != len(nodes_d):
+            return False, "文件数变化 %d -> %d" % (len(order_s), len(nodes_d))
+        if {p for p, _ in order_s} != set(nodes_d):
+            return False, "文件集不同"
+        for p, node_s in order_s:
+            node_d = nodes_d[p]
+            if p in skip_paths:
+                continue
+            for key in ("size", "integrity"):
+                if node_s.get(key) != node_d.get(key):
+                    return False, "%s 的 %s 变化" % (p, key)
+            if bool(node_s.get("unpacked")) != bool(node_d.get("unpacked")):
+                return False, "%s unpacked 标志变化" % p
+            if node_s.get("unpacked"):
+                continue
+            fs.seek(base_s + int(node_s["offset"]))
+            fd.seek(base_d + int(node_d["offset"]))
+            left = int(node_s["size"])
+            while left > 0:
+                chunk = min(COPY_CHUNK, left)
+                bs = fs.read(chunk)
+                bd = fd.read(chunk)
+                if bs != bd:
+                    return False, "%s 字节不同" % p
+                if not bs:
+                    return False, "%s 读取提前结束" % p
+                left -= len(bs)
+    return True, ""
+
+
 # ---------------------------------------------------------------- 环境检查
 
 def resolve_asar(explicit):
@@ -595,6 +675,41 @@ def verify_installed(asar_path, expect_ours, expect_zusage):
 
 # ---------------------------------------------------------------- selftest
 
+# 合成 asar 夹具（手写 header + 指定偏移；无真实路径/凭据）。
+# in-order 夹具特意把 unpacked 节点放在两个 packed 节点之间且其 offset 恒 0：
+# 遍历不跳过它会把 in-order 源误判为乱序（[6, 0, 8, 14] 递减）。
+SYNTH_FILES_IN = {
+    "a.js": {"offset": "6", "size": 2},
+    "u.js": {"offset": "0", "size": 3, "unpacked": True},
+    "out": {"files": {"main": {"files": {
+        "index.js": {"offset": "8", "size": 6}}}}},
+    "z.js": {"offset": "14", "size": 2},
+}
+SYNTH_PAYLOAD_IN = b"\0" * 6 + b"aa" + b"entry!" + b"zz"
+SYNTH_FILES_OUT = {
+    "a.js": {"offset": "10", "size": 2},
+    "out": {"files": {"main": {"files": {
+        "index.js": {"offset": "0", "size": 6}}}}},
+    "z.js": {"offset": "6", "size": 2},
+}
+SYNTH_PAYLOAD_OUT = b"entry!" + b"zz" + b"\0" * 2 + b"aa"
+
+
+def _write_synth_asar(path, files, payload):
+    """手写微型 asar（selftest 夹具）：files = header 的 files 字典，payload = 数据区字节。"""
+    header = {"files": files}
+    hb = json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    d = len(hb)
+    c = (d + 4 + ALIGN - 1) // ALIGN * ALIGN
+    b_total = c + 4
+    with open(path, "wb") as f:
+        f.write(struct.pack("<4I", 4, b_total, c, d))
+        f.write(hb)
+        f.write(b"\0" * (c - d - 4))
+        f.write(payload)
+    return path
+
+
 def cmd_selftest(asar_path):
     print("[selftest] 目标:", asar_path)
     if not asar_path.is_file():
@@ -605,10 +720,46 @@ def cmd_selftest(asar_path):
     order, nodes, count = flatten(asar_path)
     info("header 可解析，文件数 %d，大小 %d 字节" % (count, asar_path.stat().st_size))
 
+    # 乱序判据钉死（2026-12-01 P2 step 5）：header 序遍历 payload 偏移非递减 = in-order，
+    # 否则 out-of-order；遍历跳过 unpacked 节点（其 offset 恒 0，计入必误报）。
+    # 禁止硬编码文件数断言（asar 随宿主升级会变）。
+    in_order = is_in_order_asar(asar_path)
+    if in_order:
+        info("载荷偏移在 header 序下非递减（in-order 源，逐字节判据适用）")
+    else:
+        info("载荷偏移在 header 序下乱序（out-of-order 源：官方 4.1.2 同款形态，改用结构判据）")
+
     workdir = Path(tempfile.mkdtemp(prefix="readaloud-selftest-"))
     failures = 0
     try:
-        # --- 1) 未改动 entry 重打 → 必须逐字节等于原包
+        # --- 0) 乱序判定夹具：两个微型合成 asar（手写 header + 乱序/顺序偏移）
+        #     + repack() 输出天然 in-order 的对照
+        synth_in = _write_synth_asar(workdir / "synth-in.asar",
+                                     SYNTH_FILES_IN, SYNTH_PAYLOAD_IN)
+        synth_out = _write_synth_asar(workdir / "synth-out.asar",
+                                      SYNTH_FILES_OUT, SYNTH_PAYLOAD_OUT)
+        det_in = is_in_order_asar(synth_in)
+        det_out = is_in_order_asar(synth_out)
+        if det_in and not det_out:
+            ok("乱序判定：in-order 合成 asar 判 in、out-of-order 合成 asar 判 out")
+        else:
+            bad("乱序判定异常：synth_in=%s synth_out=%s" % (det_in, det_out))
+            failures += 1
+        seq_with_unpacked = [int(n["offset"]) for _p, n in flatten(synth_in)[0]]
+        if not all(a <= b for a, b in zip(seq_with_unpacked, seq_with_unpacked[1:])):
+            ok("unpacked 节点 offset 恒 0：计入会把 in-order 源误判为乱序（遍历跳过它是必需的）")
+        else:
+            bad("夹具异常：含 unpacked 的偏移序列竟然非递减")
+            failures += 1
+        synth_repack = workdir / "synth-repack.asar"
+        repack(synth_in, {"/out/main/index.js": b"entry!"}, synth_repack)
+        if is_in_order_asar(synth_repack):
+            ok("repack 输出天然 in-order（对照成立）")
+        else:
+            bad("repack 输出被判乱序（布局不变量破了）")
+            failures += 1
+
+        # --- 1) 未改动 entry 重打 → in-order 源逐字节等于原包；out-of-order 源改全量审计
         entry = entry_bytes_of(asar_path)
         info("入口 %s：%d 字节" % (ENTRY, len(entry)))
         same = workdir / "same.asar"
@@ -617,11 +768,22 @@ def cmd_selftest(asar_path):
         dt = __import__("time").time() - t0
         h_src = sha256_file(asar_path)
         h_dst = sha256_file(same)
-        if h_src == h_dst:
-            ok("未改动重打逐字节相同（%.2fs, sha256=%s）" % (dt, h_src[:16]))
+        if in_order:
+            if h_src == h_dst:
+                ok("未改动重打逐字节相同（%.2fs, sha256=%s）" % (dt, h_src[:16]))
+            else:
+                bad("未改动重打字节不同：%s != %s" % (h_src, h_dst))
+                failures += 1
         else:
-            bad("未改动重打字节不同：%s != %s" % (h_src, h_dst))
-            failures += 1
+            # out-of-order 源：任何「紧致重排」都不可能逐字节还原原包（载荷序 ≠ 头序），
+            # 改判全量审计：文件集/count/size/integrity/unpacked 不变 + 逐文件字节比对。
+            audit_ok, audit_detail = audit_repack_unchanged(asar_path, same)
+            if audit_ok:
+                ok("未改动重打审计通过（%.2fs, out-of-order 源不判逐字节等同）："
+                   "文件集/元数据不变且逐文件字节与源一致" % dt)
+            else:
+                bad("未改动重打审计失败：%s" % audit_detail)
+                failures += 1
 
         # --- 2) 改动 entry 重打 → 只有 entry 与其后偏移变化
         delta_text = b"\n;/* readaloud selftest marker 0123456789 */"
@@ -641,69 +803,88 @@ def cmd_selftest(asar_path):
             bad("改动后文件数变化：%d -> %d" % (count, count2))
             failures += 1
 
-        entry_idx = next(i for i, (p, _) in enumerate(order) if p == "/" + ENTRY)
-        delta = len(modified) - len(entry)
-        bad_offset = []
-        bad_meta = []
-        for i, (p, node_old) in enumerate(order):
-            node_new = nodes2.get(p)
-            if node_new is None:
-                bad_meta.append("%s 丢失" % p)
-                continue
-            if p != "/" + ENTRY:
-                if node_old.get("size") != node_new.get("size"):
-                    bad_meta.append("%s size 变化" % p)
-                if node_old.get("integrity") != node_new.get("integrity"):
-                    bad_meta.append("%s integrity 变化" % p)
-            if node_old.get("unpacked") or node_new.get("unpacked"):
-                continue
-            off_old = int(node_old["offset"])
-            off_new = int(node_new["offset"])
-            if i < entry_idx:
-                if off_old != off_new:
-                    bad_offset.append("%s 前置偏移变化 %d->%d" % (p, off_old, off_new))
-            elif i == entry_idx:
-                # 入口本身位置不变（前置文件大小都没变），只是内容变长
-                if off_old != off_new:
-                    bad_offset.append("%s 入口偏移变化 %d->%d" % (p, off_old, off_new))
+        if in_order:
+            entry_idx = next(i for i, (p, _) in enumerate(order) if p == "/" + ENTRY)
+            delta = len(modified) - len(entry)
+            bad_offset = []
+            bad_meta = []
+            for i, (p, node_old) in enumerate(order):
+                node_new = nodes2.get(p)
+                if node_new is None:
+                    bad_meta.append("%s 丢失" % p)
+                    continue
+                if p != "/" + ENTRY:
+                    if node_old.get("size") != node_new.get("size"):
+                        bad_meta.append("%s size 变化" % p)
+                    if node_old.get("integrity") != node_new.get("integrity"):
+                        bad_meta.append("%s integrity 变化" % p)
+                if node_old.get("unpacked") or node_new.get("unpacked"):
+                    continue
+                off_old = int(node_old["offset"])
+                off_new = int(node_new["offset"])
+                if i < entry_idx:
+                    if off_old != off_new:
+                        bad_offset.append("%s 前置偏移变化 %d->%d" % (p, off_old, off_new))
+                elif i == entry_idx:
+                    # 入口本身位置不变（前置文件大小都没变），只是内容变长
+                    if off_old != off_new:
+                        bad_offset.append("%s 入口偏移变化 %d->%d" % (p, off_old, off_new))
+                else:
+                    if off_new != off_old + delta:
+                        bad_offset.append("%s 后置偏移 %d->%d（期望 %d）" %
+                                          (p, off_old, off_new, off_old + delta))
+            if not bad_meta:
+                ok("非入口文件的 size/integrity 全部未变")
             else:
-                if off_new != off_old + delta:
-                    bad_offset.append("%s 后置偏移 %d->%d（期望 %d）" %
-                                      (p, off_old, off_new, off_old + delta))
-        if not bad_meta:
-            ok("非入口文件的 size/integrity 全部未变")
-        else:
-            bad("非入口文件元数据变化：%s" % bad_meta[:5])
-            failures += 1
-        if not bad_offset:
-            ok("偏移只按入口长度差 %+d 平移（前置不变，后置整体平移）" % delta)
-        else:
-            bad("偏移异常：%s" % bad_offset[:5])
-            failures += 1
+                bad("非入口文件元数据变化：%s" % bad_meta[:5])
+                failures += 1
+            if not bad_offset:
+                ok("偏移只按入口长度差 %+d 平移（前置不变，后置整体平移）" % delta)
+            else:
+                bad("偏移异常：%s" % bad_offset[:5])
+                failures += 1
 
-        # 内容比对：一次开文件顺序比两个 payload 区段（入口之前 / 入口之后），
-        # 不做「每个文件重读一次 header」——8MB header × 数万文件会跑成小时级。
-        base_old = payload_base(asar_path)
-        base_new = payload_base(mod_path)
-        node_entry_old = nodes["/" + ENTRY]
-        node_entry_new = nodes2["/" + ENTRY]
-        off_entry_old = int(node_entry_old["offset"])
-        off_entry_new = int(node_entry_new["offset"])
-        size_entry_old = int(node_entry_old["size"])
-        size_entry_new = int(node_entry_new["size"])
-        seg_before = min(off_entry_old, off_entry_new)
-        tail_old = asar_path.stat().st_size - base_old - off_entry_old - size_entry_old
-        tail_new = mod_path.stat().st_size - base_new - off_entry_new - size_entry_new
-        before_same = compare_segment(asar_path, base_old, mod_path, base_new, seg_before)
-        after_same = (tail_old == tail_new and
-                      compare_segment(asar_path, base_old + off_entry_old + size_entry_old,
-                                      mod_path, base_new + off_entry_new + size_entry_new,
-                                      tail_old))
-        if before_same and after_same:
-            ok("入口前后的 payload 区段逐字节相同（非入口文件内容全等）")
+            # 内容比对：一次开文件顺序比两个 payload 区段（入口之前 / 入口之后），
+            # 不做「每个文件重读一次 header」——8MB header × 数万文件会跑成小时级。
+            base_old = payload_base(asar_path)
+            base_new = payload_base(mod_path)
+            node_entry_old = nodes["/" + ENTRY]
+            node_entry_new = nodes2["/" + ENTRY]
+            off_entry_old = int(node_entry_old["offset"])
+            off_entry_new = int(node_entry_new["offset"])
+            size_entry_old = int(node_entry_old["size"])
+            size_entry_new = int(node_entry_new["size"])
+            seg_before = min(off_entry_old, off_entry_new)
+            tail_old = asar_path.stat().st_size - base_old - off_entry_old - size_entry_old
+            tail_new = mod_path.stat().st_size - base_new - off_entry_new - size_entry_new
+            before_same = compare_segment(asar_path, base_old, mod_path, base_new, seg_before)
+            after_same = (tail_old == tail_new and
+                          compare_segment(asar_path, base_old + off_entry_old + size_entry_old,
+                                          mod_path, base_new + off_entry_new + size_entry_new,
+                                          tail_old))
+            if before_same and after_same:
+                ok("入口前后的 payload 区段逐字节相同（非入口文件内容全等）")
+            else:
+                bad("payload 区段不同（前=%s 后=%s）" % (before_same, after_same))
+                failures += 1
         else:
-            bad("payload 区段不同（前=%s 后=%s）" % (before_same, after_same))
-            failures += 1
+            # out-of-order 源：偏移/区段断言同替为结构不变量集（plan step 5）：
+            # 文件集相同；每个非入口文件字节 == 源同路径字节；新偏移在 header 序下连续且
+            # 单调；unpacked 标志保留；count/size/integrity 不变。
+            audit_ok, audit_detail = audit_repack_unchanged(asar_path, mod_path,
+                                                            skip_paths=("/" + ENTRY,))
+            if audit_ok:
+                ok("非入口文件字节 == 源同路径字节（position-independent；"
+                   "size/integrity/unpacked 不变、文件集相同）")
+            else:
+                bad("重排审计失败：%s" % audit_detail)
+                failures += 1
+            contig_ok, contig_detail = offsets_contiguous(order2)
+            if contig_ok:
+                ok("新偏移在 header 序下连续且单调（unpacked 除外，首文件从 0 起）")
+            else:
+                bad("新偏移不连续：%s" % contig_detail)
+                failures += 1
 
         # --- 3) 注入行逻辑（不写盘）
         new_entry, stripped, removed = build_new_entry(entry)

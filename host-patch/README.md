@@ -22,7 +22,7 @@
 | `readaloud-loader.cjs` | **主进程**：解析 python → 起 127.0.0.1 临时端口 HTTP 桥（`/health` `/voices` `/tts` 流式）→ 只向 URL 含 `app.asar/out/renderer` 的窗口注入渲染脚本；失败只记日志 |
 | `readaloud-renderer.js` | **渲染层**：定位操作栏 → clone 复制按钮 → 喇叭图标 + `aria-label="朗读"` → 🔊 后插倍速按钮（循环 `1.0×/1.25×/1.5×/2.0×/0.75×`，存 localStorage）→ 点击取活节点 `innerText` → 按句切块流式 `<audio>` 播放 → 再点停止 → 不可用时降级 `speechSynthesis` → `MutationObserver` 兜底重注入 |
 | `patch-readaloud.py` | **asar 补丁器**：`selftest` / `install` / `remove` / `check` |
-| `readaloud-keys-watcher.py` | **watcher v3（常驻）**：等 ZCode 完全退出 → 等自动更新器静默（按 `ExecutablePath` 判定；读不到路径的进程一律不判为更新器；Squirrel provider 另认 `%LOCALAPPDATA%` 布局） → 清残留 `install_monitor` → 装朗读键（消息操作栏按钮） → 校验朗读键注入行（check） → 装 zusage 状态条补丁 → **仅 `app.asar` sha256 变化才重启**（重启前复检客户端，避免双开）；`selftest` 子命令离线自检决策链；5s 轮询；7 天超时退出，由计划任务重新武装 |
+| `readaloud-keys-watcher.py` | **watcher v3（常驻）**：等 ZCode 完全退出 → **版本门**（pending 更新包版本 > 现役 `app.asar` 版本 = 换包未完成：5s 轮询等相等，900s 上限 fail-closed abort；`update-info.json` 不可解析 / 现役版本读不出同样 hold+告警） → 等自动更新器静默（按 `ExecutablePath` 判定；读不到路径的进程一律不判为更新器；Squirrel provider 另认 `%LOCALAPPDATA%` 布局） → 清残留 `install_monitor` → **写盘前版本门**（abort-only：朗读键 install 前、状态条 install 前各查一次，关了立即 abort，不等 900s） → 装朗读键（消息操作栏按钮） → 校验朗读键注入行（check） → 装 zusage 状态条补丁 → **仅 `app.asar` sha256 变化才重启**（重启前复检客户端，避免双开）；轮后复检（客户端未跑时盯 asar 身份 `(size, mtime_ns)` 5 分钟，变化再跑一轮，门照查）；`selftest` 子命令离线自检决策链；5s 轮询；7 天超时退出，由计划任务重新武装 |
 | `arm-watcher.ps1` | 武装脚本（幂等）：`readaloud-keys-watcher.py` 已在跑则跳过，否则隐藏窗口启动它；python 解释器分级探测（默认安装位 → `Get-Command python/python3` → 报错退出非 0）；计划任务 `ZCode-ReadAloudWatcher`（登录时 + 每小时）的入口 |
 | `register-task.ps1` | 计划任务注册脚本（幂等）：注册/更新 `ZCode-ReadAloudWatcher`（AtLogOn 当前用户 + 每小时重复；动作 = pwsh 全路径跑 `arm-watcher.ps1`；主体 = 当前用户 Interactive，不用 S4U/密码；`MultipleInstances=IgnoreNew`；`ExecutionTimeLimit=0` 是**防御性设置**——arm 脚本用 `Start-Process`（无 `-Wait`）启动 watcher 后立刻退出，任务本体从不拥有 watcher 进程，当前实现下 `PT1H` 与 `PT0S` 无实际差别；将来若 arm 改成前台跑 watcher，`PT1H` 才会砍掉常驻进程）。**任务丢了就重跑它** |
 | `install.ps1` / `uninstall.ps1` | PS7 runbook（全路径 `C:\Program Files\PowerShell\7\pwsh.exe`，自动用 PS7 重跑自己） |
@@ -48,7 +48,7 @@
 
 ```powershell
 python patch-readaloud.py check              # 注入状态 + 行数 + 入口语法（Electron --check）
-python patch-readaloud.py selftest           # 重打包逐字节自检（不动现役 asar）
+python patch-readaloud.py selftest           # 重打包自检（乱序 asar 走结构判据；不动现役 asar）
 python patch-readaloud.py install            # ZCode 运行中会拒绝
 python patch-readaloud.py remove             # strip-only
 python patch-readaloud.py install --asar "D:\Other\resources\app.asar"
@@ -170,12 +170,18 @@ zusage 会自动重装自己的注入行（`hooks.json` 的 SessionStart 在每�
 计划任务 ZCode-ReadAloudWatcher（登录时 + 每小时；任务丢了就重跑 register-task.ps1 复现）
   -> arm-watcher.ps1（幂等武装：watcher 已在跑则跳过）
   -> readaloud-keys-watcher.py v3 常驻（tasklist 5s 轮询等 ZCode 完全退出）
-  -> 退出后：等自动更新器静默（按可执行文件路径判定）-> 清残留 install_monitor
+  -> 退出后：版本门（pending 包版本 > 现役 asar 版本 = 换包未完成，5s 轮询等相等，
+     900s 上限 fail-closed abort；update-info.json 不可解析 / 现役版本读不出 -> hold+告警）
+     -> 等自动更新器静默（按可执行文件路径判定）-> 清残留 install_monitor
+     -> 写盘前版本门（abort-only：朗读键 install 前、状态条 install 前各查一次，
+        关了立即 abort，不等 900s）
      -> 装朗读键（消息操作栏按钮；先落地：它不自愈）
      -> 校验朗读键注入行（check；非零只记日志，重启与否只看 sha）
      -> 装 zusage 状态条补丁（带 ZUSAGE_MONITOR_QUIET=1，自愈时不弹黑窗）
      -> 对比 app.asar sha256
-  -> 仅当 sha 真的变化才重启 ZCode（无变更不打扰）；7 天超时退出，由任务重新武装
+  -> 仅当 sha 真的变化才重启 ZCode（无变更不打扰）；轮后复检（客户端未跑时盯 asar
+     身份 (size, mtime_ns) 5 分钟，变化再跑一轮、门照查；客户端复活即提前退出）；
+     7 天超时退出，由任务重新武装
 ```
 
 > **顺序不能反（2026-11-13 01:08 事故）**：那轮 zusage 状态条先占了 8 秒，轮到朗读键时用户
@@ -268,7 +274,9 @@ watcher 只记日志「客户端已自行启动，不重复重启」，不再拉
 # 下面的 D:\ZCode\... 均为本机示例路径，请按实际安装位置替换
 # （或先设 $env:ZCODE_EXE / $env:READALOUD_ASAR）
 
-# 1) 重打包逐字节相等 + 只入口偏移变化 + 注入行不变量 + 入口语法
+# 1) 重打包自检：in-order 源判逐字节相等 + 只入口偏移变化；out-of-order 源
+#    （官方 4.1.2 同款形态，载荷序 ≠ 头序）改判结构不变量（integrity 审计 +
+#    逐文件字节比对 + 新偏移连续单调）；注入行不变量 + 入口语法
 python patch-readaloud.py selftest
 
 # 2) 语法（ESM 要用 .mjs 副本）
