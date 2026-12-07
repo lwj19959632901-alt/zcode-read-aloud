@@ -277,7 +277,7 @@ CLI 的 `--rate` 范围 `-10..10`，按 5 的步长映射到同一组百分比�
 | 坑 | 现象 | 对策 |
 | --- | --- | --- |
 | **widget 文件名前缀** | `--vizdir <目录>` 的产物名是 `read-aloud-<title>.html`，不是 `<title>.html` | 想要 `read-aloud-context.html` 就传 `--title context`（默认 title 已经是 `context`，但显式写更省心）；`--out` 则是原样文件名，不加前缀 |
-| **PS7 必须全路径** | 用短名 `pwsh` 会解析到 WindowsApps 的应用别名桩（85 字节），**静默失败**（计划任务里尤其容易踩） | 一律用 `C:/Program Files/PowerShell/7/pwsh.exe`（CLI 里已硬编码这个全路径） |
+| **PS7 必须全路径** | 用短名 `pwsh` 会解析到 WindowsApps 的应用别名桩（85 字节），**静默失败** | 一律用 `C:/Program Files/PowerShell/7/pwsh.exe`（CLI 里已硬编码这个全路径） |
 | **`minimax` 消耗额度** | `--engine minimax` 走 local-ai 的 `llm.mjs tts`，属**套餐内**调用，但**会消耗订阅额度** | 默认引擎是在线神经音色 `edge`；只在确实需要提质时显式 `--engine minimax` |
 | **`edge` 不可用自动回落** | 未装 `edge-tts`（或联网失败）时 | 自动回落离线 `sapi` 并 stderr 提示（已装 edge-tts 时默认引擎就是它）；想强制离线用 `--engine sapi` |
 | **默认会话会取错** | 多窗口并行时，不带 `--session` 的 `dump` 取到另一个窗口的会话且不报错 | 用 `--session-by-text` 指纹定位或显式 `--session`，详见「会话定位」一节 |
@@ -345,9 +345,11 @@ AI Agent 会话库里混着大量**非对话内容**：系统提示词、deferre
 
 风险须知：
 
-- **官方升级会整包替换 `app.asar`**，注入行随之消失、按钮不见 —— 常驻 watcher v3 会自动自愈
-  （计划任务 `ZCode-ReadAloudWatcher`，登录时 + 每小时；任务丢了重跑 `host-patch/register-task.ps1`
-  复现），急用也可手动重跑 `install.ps1`；
+- **官方升级会整包替换 `app.asar`**，注入行随之消失、按钮不见 —— 修复走 zusage `install_monitor`
+  单通道（把朗读行预注入其待换包，退出窗口一次换入双注入；自拉起仅在有应用内「重启 ZCode」
+  交接请求时，托盘退出后手动重开是常态），或退出窗口手动重跑 `install.ps1`；
+  配方见 [`host-patch/README.md`](host-patch/README.md)「升级 ZCode 之后」。
+  常驻 watcher 与计划任务 `ZCode-ReadAloudWatcher` 已于 2026-12-08 按用户裁决退役；
 - 安装 / 卸载都要求**完全退出 ZCode**（含托盘/后台进程），工具检测到运行中会直接拒绝；
 - **仅适用于 Windows + ZCode 桌面端**；卸载只剥离注入行（strip-only），不会用旧备份覆盖 asar。
 
