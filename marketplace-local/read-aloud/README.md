@@ -60,7 +60,7 @@ fallback 时面板状态栏显示实际会话 id 供核对。
 
 ## 与 CLI 的关系
 
-用户级 `read-aloud` 技能和 CLI（`read-aloud.mjs`）支持 SAPI（离线）和 minimax 引擎。面板插件**只**使用 edge-tts（在线神经音色）。CLI 有 SAPI 离线兜底，面板没有。
+用户级 `read-aloud` 技能和 CLI（`read-aloud.mjs`）支持 edge（默认）与 SAPI（离线）引擎。面板插件**只**使用 edge-tts（在线神经音色）。CLI 有 SAPI 离线兜底，面板没有。
 
 ## vendor 同步流程
 

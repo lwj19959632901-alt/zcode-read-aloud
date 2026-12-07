@@ -1,6 +1,6 @@
 ---
 name: read-aloud-panel
-description: "Use when the user asks to read the current session aloud via the side panel, wants to switch voice/rate in the read-aloud panel, needs to stop reading, or asks about the read-aloud plugin's tools (speak_session, speak_chunk, list_voices, session_info). Covers panel interaction, stop semantics, rate limits, and troubleshooting. Yields TTS requests to local-ai skill and text-to-speech to the read-aloud CLI skill."
+description: "Use when the user asks to read the current session aloud via the side panel, wants to switch voice/rate in the read-aloud panel, needs to stop reading, or asks about the read-aloud plugin's tools (speak_session, speak_chunk, list_voices, session_info). Covers panel interaction, stop semantics, rate limits, and troubleshooting. Yields text-to-speech requests to the read-aloud CLI skill."
 ---
 
 # read-aloud-panel
@@ -98,4 +98,4 @@ autoplay. The panel catches the `play()` Promise rejection and shows a hint:
 
 ## Difference from CLI skill
 
-The user-level `read-aloud` skill and CLI (`read-aloud.mjs`) support SAPI (offline) and minimax engines with automatic fallback. The panel plugin **only** uses edge-tts (online neural voices). The CLI has SAPI offline fallback; the panel does not.
+The user-level `read-aloud` skill and CLI (`read-aloud.mjs`) support edge (default) and SAPI (offline) engines. The panel plugin **only** uses edge-tts (online neural voices). The CLI has SAPI offline fallback; the panel does not.

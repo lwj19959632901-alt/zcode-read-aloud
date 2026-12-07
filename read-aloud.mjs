@@ -6,14 +6,14 @@
 //            会话定位：--session <id> 显式指定 / --session-by-text <指纹> 文本指纹定位（互斥）；
 //            指纹只认真实用户消息（role=user + type=text + 非合成注入）；
 //            都不给才走默认解析（最近更新的主会话，多窗口并行时会取错，故只在明确知道时用）
-//   speak    无头朗读（引擎 edge 默认，不可用时自动回落离线 sapi / minimax；--dry-run 只打印命令）
+//   speak    无头朗读（引擎 edge 默认，不可用时自动回落离线 sapi；--dry-run 只打印命令）
 //   widget   把 dump 文本生成内联 HTML 片段（ZCode Gen UI，宿主唯一受支持的 UI 面）
 //   voices   列 SAPI 语音（标注 zh-CN，并说明与浏览器语音表的差异）
 //   sessions 列最近会话（过滤子代理会话），便于选 --session
 //
 // 硬约束：db.sqlite 一律 readOnly 打开、单次查询、零写入；正文默认经文件传递（不经命令行），
-// 书面例外只有 minimax 与 edge 两个引擎（llm.mjs 只收位置参数、edge-tts 只收 --text，两者均无
-// stdin/文件模式；minimax 分块 ≤3000 字）；sapi 的正文一律经 UTF-8 无 BOM 文件传递。
+// 书面例外只有 edge 一个引擎（edge-tts 只收 --text，无 stdin/文件模式；分块 ≤120 字）；
+// sapi 的正文一律经 UTF-8 无 BOM 文件传递。
 
 import fs from "node:fs";
 import os from "node:os";
@@ -32,8 +32,7 @@ for (const [key, tag] of Object.entries(ROLE_TAGS)) TAG_TO_ROLE[tag] = key;
 const ZWSP = "​"; // 行首转义用零宽空格：不可见、朗读无影响，用于防止正文被误判成角色标记
 const CODE_PLACEHOLDER = "（代码略）";
 const DEFAULT_MAX_CHARS = 12000;
-const SAPI_MAX_CHUNK = 120; // SAPI 单块上限（超长走二次切分）
-const MINIMAX_MAX_CHUNK = 3000; // llm.mjs tts 的位置参数上限（Windows 命令行安全区）
+const SAPI_MAX_CHUNK = 120; // SAPI/edge 单块上限（超长走二次切分）
 const WIDGET_MAX_SENTENCE = 200; // 片段里单句展示上限
 const SAPI_VOICE_PREFERENCE = ["Microsoft Huihui", "Yaoyao", "Kangkang"];
 // 默认引擎：edge（神经网络音色，需联网）。edge-tts 不可用或合成失败时自动回落离线 sapi。
@@ -67,7 +66,6 @@ const SAPI_PART_NAME_RE = /^chunk_\d+\.wav$/;
 const SAPI_CONCAT_NAME = "read-aloud-concat.txt";
 const SESSION_TEXT_SEARCH_LIMIT = 10; // --session-by-text 默认在最近 10 个主会话里找指纹
 const PS7 = "C:/Program Files/PowerShell/7/pwsh.exe";
-const LOCAL_AI_LLM = path.join(os.homedir(), ".zcode", "skills", "local-ai", "llm.mjs");
 const WIDGET_ROOT_ID = "read-aloud-widget";
 
 // ---------------------------------------------------------------- 小工具
@@ -651,7 +649,7 @@ function ffmpegConcatWav(parts, target) {
   return target;
 }
 
-// mp3 分块 → 单条 44.1k 单声道 wav。SoundPlayer 只吃 wav，所以 edge/minimax 的出声路径
+// mp3 分块 → 单条 44.1k 单声道 wav。SoundPlayer 只吃 wav，所以 edge 的出声路径
 // 必须先转码（分块是 mp3，不能 -c copy 进 wav 容器）。
 function concatMp3ToWav(parts, target) {
   if (!parts.length) throw new Error("没有可合并的分块音频");
@@ -737,20 +735,6 @@ function sapiPlan(chunks, options) {
   return { engine: "sapi", chunks: chunks, voice: voice, rate: options.rate, command: PS7, args: args, wavDir: wavDir, wav: options.wav || null };
 }
 
-function minimaxPlan(chunks, options) {
-  const llm = options.llm || LOCAL_AI_LLM;
-  if (!fs.existsSync(llm)) throw new Error("找不到 local-ai 入口: " + llm);
-  const dir = options.wav ? path.dirname(path.resolve(options.wav)) : path.join(os.tmpdir(), "read-aloud-minimax");
-  const commands = chunks.map(function (chunk, index) {
-    return {
-      command: process.execPath,
-      args: [llm, "tts", chunk, "--out", path.join(dir, "part" + String(index + 1).padStart(3, "0") + ".mp3")],
-      out: path.join(dir, "part" + String(index + 1).padStart(3, "0") + ".mp3"),
-    };
-  });
-  return { engine: "minimax", chunks: chunks, commands: commands, dir: dir, wav: options.wav || null };
-}
-
 // edge-tts 可用性探测：spawn 失败（典型是 ENOENT，未安装）即视为「引擎不可用」。
 // 只有这类错误允许回落 sapi；其它错误（缺 ffmpeg、参数写错等）照旧抛，保持 fail-closed。
 function isEdgeUnavailable(err) {
@@ -827,14 +811,12 @@ function edgePlan(chunks, options, spawn) {
 function buildSpeakPlan(text, options) {
   const messages = parseDump(text);
   const requested = options.engine || DEFAULT_ENGINE;
-  if (requested !== "sapi" && requested !== "minimax" && requested !== "edge") {
-    throw new Error("未知引擎: " + requested + "（可选 sapi / minimax / edge）");
+  if (requested !== "sapi" && requested !== "edge") {
+    throw new Error("未知引擎: " + requested + "（可选 sapi / edge）");
   }
-  const maxLen = requested === "minimax" ? MINIMAX_MAX_CHUNK : SAPI_MAX_CHUNK;
-  const chunks = buildSpeechChunks(messages, maxLen);
+  const chunks = buildSpeechChunks(messages, SAPI_MAX_CHUNK);
   if (!chunks.length) throw new Error("输入文本没有可朗读内容");
   if (requested === "sapi") return sapiPlan(chunks, options);
-  if (requested === "minimax") return minimaxPlan(chunks, options);
   try {
     return edgePlan(chunks, options, options.spawn);
   } catch (err) {
@@ -868,11 +850,7 @@ function printPlan(plan) {
       lines.push("[dry-run] " + command.command + " " + command.args.map(quoteArg).join(" "));
       lines.push("[dry-run]   块 " + (index + 1) + "/" + plan.chunks.length + " 预览: " + preview);
     });
-    if (plan.engine === "minimax") {
-      lines.push("[dry-run] 分块经 argv 传递（llm.mjs 只收位置参数，无 stdin/文件模式；≤" + MINIMAX_MAX_CHUNK + " 字）");
-    } else {
-      lines.push("[dry-run] 分块经 argv 传递（edge-tts 只收 --text，无 stdin/文件模式；≤" + SAPI_MAX_CHUNK + " 字）");
-    }
+    lines.push("[dry-run] 分块经 argv 传递（edge-tts 只收 --text，无 stdin/文件模式；≤" + SAPI_MAX_CHUNK + " 字）");
   }
   plan.chunks.forEach(function (chunk, index) {
     lines.push("[dry-run] 块 " + (index + 1) + "/" + plan.chunks.length + " (" + chunk.length + " 字): " + chunk.slice(0, 60));
@@ -1591,7 +1569,7 @@ function runSapiPlan(plan) {
 }
 
 // 计划自持的独占分块目录（edge 的 mkdtemp 目录）收尾清理：成功、失败、dry-run 都走这里。
-// 非 owned 目录（minimax 的固定目录 / 用户 --wav 所在目录）一律不碰；清理失败不影响结果。
+// 非 owned 目录（用户 --wav 所在目录）一律不碰；清理失败不影响结果。
 function cleanupPlanDir(plan) {
   if (!plan || !plan.ownsDir || !plan.dir) return false;
   try {
@@ -1631,7 +1609,7 @@ function installSigintCleanup() {
   return true;
 }
 
-// edge / minimax：逐块合成 mp3 → ffmpeg 转 44.1k 单声道 wav → 落盘或 SoundPlayer 出声。
+// edge：逐块合成 mp3 → ffmpeg 转 44.1k 单声道 wav → 落盘或 SoundPlayer 出声。
 function runMp3Plan(plan) {
   // SIGINT handler 只能看到模块级引用：计划一开始就登记，收尾（成功/失败/中断）一律清掉。
   activePlan = plan;
@@ -1693,7 +1671,7 @@ function drainQueuedSignals() {
 
 async function cmdSpeak(positional, options) {
   const file = positional[0];
-  if (!file) die("用法: node read-aloud.mjs speak <dump文本文件> [--engine sapi|minimax|edge] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run]");
+  if (!file) die("用法: node read-aloud.mjs speak <dump文本文件> [--engine sapi|edge] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run]");
   if (!fs.existsSync(file)) die("文件不存在: " + file);
   const text = stripBom(fs.readFileSync(file, "utf8"));
   const voice = valueOption(options.voice, "voice");
@@ -1706,7 +1684,6 @@ async function cmdSpeak(positional, options) {
     voiceHint: voice,
     rate: rate,
     wav: pathOption(options.wav, "wav"),
-    llm: pathOption(options.llm, "llm"),
   };
   let plan;
   try {
@@ -1853,7 +1830,7 @@ const USAGE = [
   "read-aloud.mjs — 朗读当前会话上下文",
   "",
   "  dump      [--session ID | --session-by-text 指纹] [--session-by-text-limit N] [--last N] [--max-chars N] [--out 文件] [--db 路径]",
-  "  speak     <文本文件> [--engine sapi|minimax|edge] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run] [--llm 路径]",
+  "  speak     <文本文件> [--engine sapi|edge] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run]",
   "  widget    <文本文件> (--out 文件 | --vizdir 目录 [--title 标题])",
   "  voices",
   "  sessions  [--last N] [--db 路径]",

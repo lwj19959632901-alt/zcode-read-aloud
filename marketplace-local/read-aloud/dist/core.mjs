@@ -1,6 +1,6 @@
 // core.mjs — 朗读插件的 vendor 核心（从 read-aloud.mjs 裁剪，2026-11-03）。
 //
-// 只含插件真正用到的 dump/分块/音色逻辑；SAPI/minimax/widget/playWav 等 CLI 专属逻辑一律不带。
+// 只含插件真正用到的 dump/分块/音色逻辑；SAPI/widget/playWav 等 CLI 专属逻辑一律不带。
 // 同步流程：正本 read-aloud.mjs 改动下列任一函数/常量 → 复制改动到本文件 →
 // 跑 test/core.test.mjs 等价断言（必须绿）→ git commit。
 // 等价断言同时 import 本文件与正本，对同一 fixture sqlite 跑 extractMessages，逐字节比对。

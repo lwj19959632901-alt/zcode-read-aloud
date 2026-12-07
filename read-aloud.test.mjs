@@ -667,22 +667,6 @@ test("speak --dry-run：sapi 命令构造（PS7 全路径 + System.Speech + 分�
   assert.match(printed, /--wav/);
 });
 
-test("speak --dry-run：minimax 走 local-ai 入口且分块 ≤3000 字", () => {
-  const long = "啊".repeat(5000);
-  const plan = buildSpeakPlan("【用户】" + long, { engine: "minimax" });
-  assert.equal(plan.engine, "minimax");
-  assert.ok(plan.commands.length >= 2, "5000 字应切两块以上");
-  for (const chunk of plan.chunks) assert.ok(chunk.length <= 3000, "minimax 分块不得超过 3000 字");
-  assert.match(plan.commands[0].args[0], /llm\.mjs$/);
-  assert.equal(plan.commands[0].args[1], "tts");
-  assert.equal(plan.commands[0].args[3], "--out");
-  assert.match(plan.commands[0].args[4], /part001\.mp3$/);
-  const printed = printPlan(plan);
-  assert.match(printed, /llm\.mjs/);
-  assert.match(printed, /--out/);
-  assert.match(printed, /≤3000/);
-});
-
 // ---------------------------------------------------------------- 5b. edge 引擎：音色/语速/产物路径
 
 // 注入用的 spawn 桩：edge-tts 未安装（ENOENT）时 node 的 spawnSync 返回 { error, status: null }
@@ -814,8 +798,8 @@ test("edge：cleanupPlanDir 只清 ownsDir 的目录，非自有目录一律不�
     fs.writeFileSync(path.join(owned, "part001.mp3"), "x", "utf8");
     assert.equal(cleanupPlanDir({ engine: "edge", dir: owned, ownsDir: true }), true, "owned 目录应被清理");
     assert.equal(fs.existsSync(owned), false, "owned 目录连同内部产物应一并清掉");
-    // 非 owned（minimax 固定目录 / 用户 --wav 所在目录）：返回 false 且原样保留
-    assert.equal(cleanupPlanDir({ engine: "minimax", dir: foreign, ownsDir: false }), false);
+    // 非 owned（用户 --wav 所在目录）：返回 false 且原样保留
+    assert.equal(cleanupPlanDir({ dir: foreign, ownsDir: false }), false);
     assert.equal(fs.existsSync(foreign), true, "非 owned 目录必须原样保留");
     assert.equal(cleanupPlanDir(null), false);
     assert.equal(cleanupPlanDir({ engine: "edge", dir: owned, ownsDir: true }), true, "目录已不存在时 force 清理不算失败、不抛");
@@ -1153,8 +1137,6 @@ test("speak：默认引擎 edge 不可用（ENOENT）时回落 sapi 并在 stder
 test("speak：非 edge 可用性错误不触发回落（fail-closed 不被放宽成 fail-open）", () => {
   // 未知引擎仍是硬错误
   assert.throws(() => buildSpeakPlan("【用户】你好。", { engine: "nope", spawn: missingEdgeSpawn() }), /未知引擎/);
-  // minimax 入口缺失也是硬错误（与 edge 无关，不受回落影响）
-  assert.throws(() => buildSpeakPlan("【用户】你好。", { engine: "minimax", llm: path.join(TMP, "no-such-llm.mjs") }), /找不到 local-ai 入口/);
   // 只有带 engineUnavailable 标记的错误才被认定为「引擎可用性/网络」问题
   assert.equal(isEdgeUnavailable(new Error("任意错误")), false);
   assert.equal(isEdgeUnavailable(null), false);

@@ -6,7 +6,7 @@
 ```
 read-aloud/
 ├── read-aloud.mjs        单文件 CLI + 片段生成器（dump / speak / widget / voices / sessions）
-├── read-aloud.test.mjs   node:test 单测（35 条）
+├── read-aloud.test.mjs   node:test 单测（56 条）
 ├── smoke_widget.py       Playwright + Chrome 真实浏览器冒烟
 ├── host-patch/           可选：ZCode 桌面端 asar 补丁（消息操作栏朗读按钮）
 ├── docs/demo.png         演示截图（占位，随首个 Release 补充）
@@ -148,18 +148,17 @@ $ node read-aloud.mjs sessions
 ### `speak` — 无头朗读
 
 ```bash
-node read-aloud.mjs speak <文本文件> [--engine edge|sapi|minimax] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run] [--llm 路径]
+node read-aloud.mjs speak <文本文件> [--engine edge|sapi] [--voice 名字] [--rate -10..10] [--wav out.wav] [--dry-run]
 ```
 
 | 参数 | 说明 |
 | --- | --- |
-| `--engine` | `edge`（默认，在线神经音色，不可用时自动回落 `sapi` 并提示）/ `sapi`（离线）/ `minimax`（套餐内，消耗额度） |
+| `--engine` | `edge`（默认，在线神经音色，不可用时自动回落 `sapi` 并提示）/ `sapi`（离线） |
 | `--voice <名字>` | edge 音色名（全名如 `zh-CN-YunxiNeural` 或短名如 `yunxi`）；sapi 为子串匹配（默认 `Microsoft Huihui` → `Yaoyao` → `Kangkang` → 第一个 zh-CN） |
 | `--rate <-10..10>` | 语速；edge 映射成 `--rate=±X%`，sapi 为 SAPI Rate |
 | `--wav <路径>` | 只落盘不播音：每块一个 wav，ffmpeg concat 合并 |
 | （不给 --wav） | 直接出声（edge 经 ffmpeg 转 wav 后 PlaySync 播放；sapi 直调 System.Speech）；Ctrl+C 可中断 |
 | `--dry-run` | 只打印将执行的命令/参数，不发声 |
-| `--llm <路径>` | `minimax` 引擎的 TTS 包装脚本入口（默认尝试 `~/.zcode/skills/local-ai/llm.mjs`，可指向任意 OpenAI 兼容的等效脚本） |
 
 ### `widget` — 生成内联 HTML 片段
 
@@ -202,7 +201,6 @@ node read-aloud.mjs voices
 | --- | --- | --- | --- |
 | `edge` | `edge-tts` CLI（`pip install edge-tts`） | 免费需联网 | **默认**。中文神经音色（晓晓/云希/云扬等 8 个）；不可用时自动回落 `sapi` |
 | `sapi` | Windows `System.Speech`（PowerShell 7 全路径调用） | 离线零成本 | Node 侧分块 → UTF-8 无 BOM 文件 → PS7 `Get-Content -Raw -Encoding utf8` 读 → 逐块 `Speak()` |
-| `minimax` | MiniMax 订阅 + TTS 包装脚本（默认尝试 `~/.zcode/skills/local-ai/llm.mjs`，`--llm` 可指定任意 OpenAI 兼容等效脚本） | 取决于所用订阅 | 提质可选项，须显式 `--engine minimax`（**消耗订阅额度**） |
 
 ## 正式插件：read-aloud v1.0.0（ZCode 侧栏面板）
 
@@ -225,10 +223,10 @@ node read-aloud.mjs voices
 | --- | --- | --- |
 | 入口 | 侧栏「朗读」面板；模型可调 `speak_session` | `node read-aloud.mjs …`；`/read-aloud` 命令；`::visualize` 按钮片段 |
 | 会话定位 | `_meta.sessionId` → 显式 `sessionId` → 最新主会话（`sessionSource` 回传 `meta`/`arg`/`fallback-latest`，fallback 时面板显示实际 id） | `--session` / `--session-by-text` 显式定位（**不依赖默认会话**） |
-| 引擎 | edge 主 + **SAPI 兜底**（见下节） | `edge` 默认 → 自动回落 `sapi`；`minimax` 需显式 `--engine minimax` |
+| 引擎 | edge 主 + **SAPI 兜底**（见下节） | `edge` 默认 → 自动回落 `sapi` |
 | 音色 | 8 个中文 edge 神经音色（面板下拉） | `voices` 列 SAPI 系统语音 + edge 8 音色 |
 | 播放形态 | 面板内逐块播放，进度/高亮/停止 | 无头出声、或 `--wav` 落盘合并 |
-| 成本 | 免费（edge 需联网） | 免费；`sapi` 离线零成本；`minimax` 消耗订阅额度 |
+| 成本 | 免费（edge 需联网） | 免费；`sapi` 离线零成本 |
 
 ### 双引擎矩阵：edge 主，SAPI 兜底
 
@@ -278,7 +276,6 @@ CLI 的 `--rate` 范围 `-10..10`，按 5 的步长映射到同一组百分比�
 | --- | --- | --- |
 | **widget 文件名前缀** | `--vizdir <目录>` 的产物名是 `read-aloud-<title>.html`，不是 `<title>.html` | 想要 `read-aloud-context.html` 就传 `--title context`（默认 title 已经是 `context`，但显式写更省心）；`--out` 则是原样文件名，不加前缀 |
 | **PS7 必须全路径** | 用短名 `pwsh` 会解析到 WindowsApps 的应用别名桩（85 字节），**静默失败** | 一律用 `C:/Program Files/PowerShell/7/pwsh.exe`（CLI 里已硬编码这个全路径） |
-| **`minimax` 消耗额度** | `--engine minimax` 走 local-ai 的 `llm.mjs tts`，属**套餐内**调用，但**会消耗订阅额度** | 默认引擎是在线神经音色 `edge`；只在确实需要提质时显式 `--engine minimax` |
 | **`edge` 不可用自动回落** | 未装 `edge-tts`（或联网失败）时 | 自动回落离线 `sapi` 并 stderr 提示（已装 edge-tts 时默认引擎就是它）；想强制离线用 `--engine sapi` |
 | **默认会话会取错** | 多窗口并行时，不带 `--session` 的 `dump` 取到另一个窗口的会话且不报错 | 用 `--session-by-text` 指纹定位或显式 `--session`，详见「会话定位」一节 |
 | **`speak` 只吃文件** | 没有直传文本 / stdin 的入口 | 正文先写进文件（**绝对 Windows 路径**，Git Bash 里的 `/tmp/...` 会被 MSYS 改写）再 `speak <文件>` |
@@ -287,20 +284,19 @@ CLI 的 `--rate` 范围 `-10..10`，按 5 的步长映射到同一组百分比�
 
 ## 设计说明
 
-### 文本经文件传递（及仅有的两个 argv 例外）
+### 文本经文件传递（及唯一的 argv 例外：edge）
 
 设计原则：**正文一律经文件传递，不经命令行**，规避 Windows 引号/编码坑。
 `sapi` 的正文一律经 UTF-8 **无 BOM** 文件传递（node 的 `writeFileSync(...,'utf8')` 不带 BOM），
 PS7 侧 `Get-Content -Raw -Encoding utf8` 读取。
 
-**书面例外：`minimax` 与 `edge` 两个引擎的分块都经 argv 传递**——两者的 CLI 都只收
-位置参数（`llm.mjs tts <文本>`）或 `--text`（`edge-tts --text <文本>`），均没有 stdin/文件模式。
-这就是把分块压小的原因：minimax ≤3000 字、edge ≤120 字，都在 Windows 命令行安全区内。
+**书面例外：`edge` 引擎的分块经 argv 传递**——`edge-tts` 只收 `--text`（`edge-tts --text <文本>`），
+没有 stdin/文件模式。这就是把分块压小的原因：edge ≤120 字，在 Windows 命令行安全区内。
 
 ### 句子分块策略
 
 先按中英文句末标点切（标点留在前块，连续 `…！？` 不切以免孤儿块），
-超长块（sapi/edge 120 字 / minimax 3000 字）按逗号、空格等软边界二次切分，仍超才硬切；**不产生空块**。
+超长块（sapi/edge 120 字）按逗号、空格等软边界二次切分，仍超才硬切；**不产生空块**。
 
 ### `--wav` 语义与中断有效性
 
@@ -358,10 +354,10 @@ AI Agent 会话库里混着大量**非对话内容**：系统提示词、deferre
 ```bash
 node --check read-aloud.mjs
 node --check read-aloud.test.mjs
-node --test read-aloud.test.mjs        # 57 条全绿（含 2 条真 CTRL_C_EVENT 用例）
+node --test read-aloud.test.mjs        # 56 条全绿（含 2 条真 CTRL_C_EVENT 用例）
 ```
 
-全量（CLI + 本地市场插件，共 156 条）：
+全量（CLI + 本地市场插件，共 155 条）：
 
 ```bash
 node --test read-aloud.test.mjs marketplace-local/read-aloud/test/core.test.mjs \
@@ -420,7 +416,7 @@ python smoke_widget.py <standalone.html>
 合成注入与助手消息不参与匹配 / 更旧会话也能命中）、`sessions` 输出三列格式、
 **PS 分块清单 `@()` 包裹回归**（单元素数组退化）、
 句子分块器（中文标点/超长二次切分/无空块）、widget 生成（HTML 转义/根 id/无 fetch/XHR/内联脚本 `node --check`）、
-`speak --dry-run` 命令构造（sapi/minimax）、spawn 失败 fail-closed（注入 mock spawnSync，不真调 PS7）、
+`speak --dry-run` 命令构造（sapi/edge）、spawn 失败 fail-closed（注入 mock spawnSync，不真调 PS7）、
 **SAPI 完成度哨兵**（退出码 0 但块数没跑满 → 中断；探测缺哨兵行 → 中断；非零退出不冒充中断）、
 **真 Ctrl+C 两组**（`--wav` 合成中途 → exit 130 + 无目标 wav + 分块目录不残留；直发声探测窗内 → 不念完整段）、
 取值型参数缺值报错、wav 头解析、voices 选择，
